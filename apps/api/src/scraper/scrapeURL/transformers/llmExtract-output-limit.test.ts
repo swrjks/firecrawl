@@ -36,7 +36,7 @@ import { CostTracking } from "../../../lib/cost-tracking";
 
 const noopLogger = createLogger({ silent: true });
 
-function run() {
+function run(costTracking = new CostTracking()) {
   return generateCompletions({
     logger: noopLogger,
     options: {
@@ -48,14 +48,49 @@ function run() {
     markdown: "page",
     model: new MockLanguageModelV3({ modelId: "gpt-4o-mini" }),
     retryModel: new MockLanguageModelV3({ modelId: "gpt-4.1-mini" }),
-    costTrackingOptions: { costTracking: new CostTracking(), metadata: {} },
+    costTrackingOptions: { costTracking, metadata: {} },
     metadata: { teamId: "test-team" },
+  });
+}
+
+function noObjectError(
+  text: string,
+  finishReason: "length" | "stop",
+  tokens = { input: 0, output: 0 },
+) {
+  return new NoObjectGeneratedError({
+    message: "No object generated: could not parse the response.",
+    text,
+    response: {
+      id: "test-response",
+      timestamp: new Date(0),
+      modelId: "gpt-4o-mini",
+    },
+    usage: {
+      inputTokens: tokens.input,
+      outputTokens: tokens.output,
+      totalTokens: tokens.input + tokens.output,
+      inputTokenDetails: {
+        noCacheTokens: tokens.input,
+        cacheReadTokens: undefined,
+        cacheWriteTokens: undefined,
+      },
+      outputTokenDetails: {
+        textTokens: tokens.output,
+        reasoningTokens: undefined,
+      },
+    },
+    finishReason,
   });
 }
 
 // Mirrors the SDK: the repair hook runs on the unparseable text, and the call
 // fails if it returns null.
-function respondWith(text: string, finishReason: "length" | "stop") {
+function respondWith(
+  text: string,
+  finishReason: "length" | "stop",
+  tokens = { input: 0, output: 0 },
+) {
   mocks.generateObject.mockImplementationOnce(async args => {
     const repaired = await args.experimental_repairText?.({
       text,
@@ -68,30 +103,7 @@ function respondWith(text: string, finishReason: "length" | "stop") {
         usage: { inputTokens: 1, outputTokens: 1 },
       };
     }
-    throw new NoObjectGeneratedError({
-      message: "No object generated: could not parse the response.",
-      text,
-      response: {
-        id: "test-response",
-        timestamp: new Date(0),
-        modelId: "gpt-4o-mini",
-      },
-      usage: {
-        inputTokens: 0,
-        outputTokens: 0,
-        totalTokens: 0,
-        inputTokenDetails: {
-          noCacheTokens: 0,
-          cacheReadTokens: undefined,
-          cacheWriteTokens: undefined,
-        },
-        outputTokenDetails: {
-          textTokens: 0,
-          reasoningTokens: undefined,
-        },
-      },
-      finishReason,
-    });
+    throw noObjectError(text, finishReason, tokens);
   });
 }
 
@@ -135,5 +147,46 @@ describe("generateCompletions at the output token limit", () => {
 
     expect(result.extract).toEqual({ items: ["a"] });
     expect(mocks.generateText).not.toHaveBeenCalled();
+  });
+});
+
+describe("generateCompletions cost tracking when no object is generated", () => {
+  it("records the tokens of a call cut off at the output limit", async () => {
+    const costTracking = new CostTracking();
+    respondWith('{"items": ["a", "b", "c', "length", {
+      input: 1200,
+      output: 16_384,
+    });
+
+    await expect(run(costTracking)).rejects.toThrow(
+      "the extracted data exceeded the model's maximum output length",
+    );
+
+    expect(costTracking.calls).toHaveLength(1);
+    expect(costTracking.calls[0]).toMatchObject({
+      type: "other",
+      model: "gpt-4o-mini",
+      tokens: { input: 1200, output: 16_384 },
+    });
+    expect(costTracking.calls[0].cost).toBeGreaterThan(0);
+  });
+
+  it("records the tokens of a call whose fenced JSON is parsed from the error", async () => {
+    const costTracking = new CostTracking();
+    // The fenced JSON is parsed from the error, after the SDK gave up on it
+    mocks.generateObject.mockRejectedValueOnce(
+      noObjectError('```json\n{"items": ["a"]}\n```', "stop", {
+        input: 800,
+        output: 20,
+      }),
+    );
+
+    const result = await run(costTracking);
+
+    expect(result.extract).toEqual({ items: ["a"] });
+    expect(costTracking.calls).toHaveLength(1);
+    expect(costTracking.calls[0]).toMatchObject({
+      tokens: { input: 800, output: 20 },
+    });
   });
 });

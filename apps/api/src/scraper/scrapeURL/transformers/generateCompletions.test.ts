@@ -321,3 +321,54 @@ describe("generateCompletions telemetry metadata", () => {
     });
   });
 });
+
+describe("generateCompletions temperature", () => {
+  it("sends the requested temperature", async () => {
+    await generateCompletions({
+      logger: noopLogger,
+      options: { temperature: 0.3 },
+      markdown: "page",
+      model: new MockLanguageModelV3({ modelId: "gpt-4o-mini" }),
+      costTrackingOptions: { costTracking: new CostTracking(), metadata: {} },
+      metadata: { teamId: "test-team" },
+    });
+
+    expect(lastCall().temperature).toBe(0.3);
+  });
+
+  it("leaves the temperature unset when none is requested", async () => {
+    await run("page", "gpt-4o-mini");
+
+    expect(lastCall().temperature).toBeUndefined();
+  });
+
+  it("keeps the only temperature gpt-5 models accept", async () => {
+    await generateCompletions({
+      logger: noopLogger,
+      options: { temperature: 0.3 },
+      markdown: "page",
+      model: new MockLanguageModelV3({ modelId: "gpt-5-mini" }),
+      costTrackingOptions: { costTracking: new CostTracking(), metadata: {} },
+      metadata: { teamId: "test-team" },
+    });
+
+    expect(lastCall().temperature).toBe(1);
+  });
+
+  it("retries crawler options generation at a different temperature each time", async () => {
+    mocks.generateObject
+      .mockRejectedValueOnce(new Error("first attempt failed"))
+      .mockRejectedValueOnce(new Error("second attempt failed"));
+
+    await generateCrawlerOptionsFromPrompt(
+      "only the blog",
+      noopLogger,
+      new CostTracking(),
+      { teamId: "test-team" },
+    );
+
+    expect(
+      mocks.generateObject.mock.calls.map(([args]) => args.temperature),
+    ).toEqual([0, 0.1, 0.3]);
+  });
+});

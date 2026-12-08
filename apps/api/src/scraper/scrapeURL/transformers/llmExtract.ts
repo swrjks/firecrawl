@@ -1025,7 +1025,10 @@ export async function generateCompletions({
       }),
     };
     if (modelId.startsWith("gpt-5")) {
+      // gpt-5 models only accept the default temperature
       baseConfig.temperature = 1;
+    } else if (options.temperature !== undefined) {
+      baseConfig.temperature = options.temperature;
     }
 
     const resolvedSchema = zodSchema
@@ -1059,6 +1062,30 @@ export async function generateCompletions({
       retryModel,
     });
 
+    const recordGenerateObjectCall = (
+      gcDetails: string,
+      usage: { inputTokens?: number; outputTokens?: number } | undefined,
+    ) => {
+      costTrackingOptions.costTracking.addCall({
+        type: "other",
+        metadata: {
+          ...costTrackingOptions.metadata,
+          gcDetails,
+          gcModel: modelId,
+        },
+        tokens: {
+          input: usage?.inputTokens ?? 0,
+          output: usage?.outputTokens ?? 0,
+        },
+        model: modelId,
+        cost: calculateCost(
+          modelId,
+          usage?.inputTokens ?? 0,
+          usage?.outputTokens ?? 0,
+        ),
+      });
+    };
+
     let result:
       | {
           object: unknown;
@@ -1071,24 +1098,7 @@ export async function generateCompletions({
       | undefined;
     try {
       result = await callGenerateObject(currentModel);
-      costTrackingOptions.costTracking.addCall({
-        type: "other",
-        metadata: {
-          ...costTrackingOptions.metadata,
-          gcDetails: "generateObject",
-          gcModel: modelId,
-        },
-        tokens: {
-          input: result.usage?.inputTokens ?? 0,
-          output: result.usage?.outputTokens ?? 0,
-        },
-        model: modelId,
-        cost: calculateCost(
-          modelId,
-          result.usage?.inputTokens ?? 0,
-          result.usage?.outputTokens ?? 0,
-        ),
-      });
+      recordGenerateObjectCall("generateObject", result.usage);
     } catch (error: unknown) {
       lastError = toError(error);
       if (
@@ -1106,24 +1116,7 @@ export async function generateCompletions({
             : currentModel.modelId;
         try {
           result = await callGenerateObject(currentModel);
-          costTrackingOptions.costTracking.addCall({
-            type: "other",
-            metadata: {
-              ...costTrackingOptions.metadata,
-              gcDetails: "generateObject fallback",
-              gcModel: modelId,
-            },
-            tokens: {
-              input: result.usage?.inputTokens ?? 0,
-              output: result.usage?.outputTokens ?? 0,
-            },
-            model: modelId,
-            cost: calculateCost(
-              modelId,
-              result.usage?.inputTokens ?? 0,
-              result.usage?.outputTokens ?? 0,
-            ),
-          });
+          recordGenerateObjectCall("generateObject fallback", result.usage);
         } catch (retryError: unknown) {
           lastError = toError(retryError);
           logger.error("Failed with fallback model", {
@@ -1134,6 +1127,8 @@ export async function generateCompletions({
         }
       } else if (NoObjectGeneratedError.isInstance(error)) {
         logger.warn("No object generated", { error });
+        // The provider bills the call even when no object came out of it
+        recordGenerateObjectCall("generateObject no object", error.usage);
         if (error.finishReason === "length") {
           throw new Error(OUTPUT_LIMIT_MESSAGE, { cause: error });
         }
@@ -1760,7 +1755,7 @@ DO NOT USE FORMATS.
 Keep it simple. Don't create too many properties, just the ones that are needed. Don't invent properties.
 Return a valid JSON schema object with properties that would capture the information requested in the prompt.`,
           prompt: `Generate a JSON schema for extracting the following information: ${prompt}`,
-          // temperature: temp,
+          temperature: temp,
         },
         costTrackingOptions: {
           costTracking,
@@ -1855,6 +1850,7 @@ Available crawler options:
 
 Return a JSON object with only the relevant options for the user's request. Don't include options that aren't relevant to the instruction. Focus on the most important options that directly address the user's intent.`,
           prompt: `Generate crawler options for: ${prompt}`,
+          temperature: temp,
         },
         costTrackingOptions: {
           costTracking,
